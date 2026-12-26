@@ -1,0 +1,16 @@
+__pycache__/
+.venv/
+.pytest_cache/
+.ruff_cache/
+dist/
+
+# Your library, matches and playlist backups stay on your machine.
+ferry-work/
+*.hezel
+*.xml
+*.csv
+
+# Nor do keys and sign-ins.
+*.p8
+*cookie*
+.env
