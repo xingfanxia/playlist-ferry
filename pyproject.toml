@@ -1,7 +1,7 @@
 [project]
 name = "playlist-ferry"
-version = "0.1.0"
-description = "Move Apple Music playlists to NetEase Cloud Music and Spotify, locally, with a match report."
+version = "0.2.0"
+description = "Move playlists between Apple Music, NetEase Cloud Music and Spotify."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"

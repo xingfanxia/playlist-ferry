@@ -16,6 +16,9 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from .service import Service
+from .sources import track
+
 ENJI = Path.home() / "Library/Application Support/Enji/cookie.txt"
 _N = int(
     "00e0b509f6259df8642dbc35662901477df22677ec152b5ff68ace615bb7b725152b3ab17a876aea8a5aa76d2e417629ec4ee341"
@@ -69,10 +72,8 @@ def _eapi(path, data):
     return (enc.update(raw + bytes([pad]) * pad) + enc.finalize()).hex().upper()
 
 
-class NetEase:
+class NetEase(Service):
     name = "netease"
-    overwrites = True
-    takes_unplayable = True  # greyed out, and back when the licence is
     batch = 200
 
     def __init__(self, cookie_file=None, per_second=2):
@@ -179,17 +180,38 @@ class NetEase:
             "playable": not blocked,
         }
 
-    def playlists(self):
-        """Your own playlists, not the ones you only saved."""
-        body = self.call("user/playlist", {"uid": self.uid, "limit": 1000, "offset": 0})
-        mine = [
-            p for p in body["playlist"] if p["creator"]["userId"] == self.uid and p.get("specialType") != 5
+    def library(self):
+        rows, more = [], True
+        while more:
+            body = self.call("user/playlist", {"uid": self.uid, "limit": 1000, "offset": len(rows)})
+            rows += body["playlist"]
+            more = body.get("more") and body["playlist"]
+        return [
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "public": p.get("privacy") == 0,
+                "kind": "followed"
+                if p["creator"]["userId"] != self.uid
+                else "liked"
+                if p.get("specialType") == 5
+                else "mine",
+            }
+            for p in rows
         ]
-        return [{"id": p["id"], "name": p["name"], "count": p["trackCount"]} for p in mine]
 
     def items(self, pid):
         body = self.call("v6/playlist/detail", {"id": pid, "n": 0, "s": 0})
         return [t["id"] for t in body["playlist"]["trackIds"]]
+
+    def tracks(self, pid):
+        ids, songs = self.items(pid), {}
+        for i in range(0, len(ids), 500):
+            asked = json.dumps([{"id": s} for s in ids[i : i + 500]])
+            for s in self.call("v3/song/detail", {"c": asked})["songs"]:
+                artists = ", ".join(a["name"] or "" for a in s["ar"])
+                songs[s["id"]] = track(s["name"], artists, (s.get("al") or {}).get("name"), ms=s.get("dt"))
+        return [songs[i] for i in ids if i in songs]
 
     @staticmethod
     def title(name):
@@ -206,6 +228,9 @@ class NetEase:
             retry=False,
         )
         return body.get("id") or body["playlist"]["id"]
+
+    def delete(self, pid):
+        self.call("playlist/remove", {"ids": f"[{pid}]"}, retry=False)
 
     def _edit(self, op, pid, ids):
         data = {"op": op, "pid": pid, "trackIds": json.dumps(ids), "imme": "true"}

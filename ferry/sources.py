@@ -1,4 +1,4 @@
-"""Read playlists out of an Apple Music export.
+"""Read playlists out of an export: Apple Music's, or one that ``ferry read`` saved.
 
 Every reader returns ``[{"name", "tracks": [{"name", "artist", "album", "cid", "ms"}]}]``.
 ``cid`` is the Apple Music catalog ID when the export has one, else "".
@@ -62,16 +62,44 @@ def read_xml(path):
 
 
 def read_csv(path):
-    """One playlist per file, with title / artist / album columns."""
+    """title / artist / album columns; a playlist column if there is more than one, else the file's name."""
     with open(path, newline="", encoding="utf-8-sig") as f:
         rows = [{(k or "").strip().lower(): v for k, v in r.items()} for r in csv.DictReader(f)]
     if rows and not ({"title", "name"} & rows[0].keys()):
         raise ValueError(f"{path}: needs a 'title' (or 'name') column")
-    tracks = [track(r.get("title") or r.get("name"), r.get("artist"), r.get("album")) for r in rows]
-    return [{"name": Path(path).stem, "tracks": tracks}]
+    lists = {}
+    for r in rows:
+        ms = r.get("ms") or ""
+        title, cid = r.get("title") or r.get("name"), r.get("apple id")
+        t = track(title, r.get("artist"), r.get("album"), cid, ms if ms.isdigit() else 0)
+        lists.setdefault((r.get("playlist") or "").strip() or Path(path).stem, []).append(t)
+    return [{"name": n, "tracks": t} for n, t in lists.items()]
 
 
-READERS = {".hezel": read_hezel, ".xml": read_xml, ".csv": read_csv}
+def read_json(path):
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    if not isinstance(data, list) or not all(isinstance(p, dict) and "tracks" in p for p in data):
+        raise ValueError(f"{path}: not a file that `ferry read` saved")
+    return [{"name": p["name"], "tracks": [track(**t) for t in p["tracks"]]} for p in data]
+
+
+def write(path, playlists):
+    """Save playlists as .json or .csv, either of which ``read`` takes back."""
+    path = Path(path)
+    if path.suffix.lower() == ".json":
+        path.write_text(json.dumps(playlists, ensure_ascii=False, indent=1), encoding="utf-8")
+    elif path.suffix.lower() == ".csv":
+        with open(path, "w", newline="", encoding="utf-8-sig") as f:
+            out = csv.writer(f)
+            out.writerow(["playlist", "title", "artist", "album", "apple id", "ms"])
+            for p in playlists:
+                for t in p["tracks"]:
+                    out.writerow([p["name"], t["name"], t["artist"], t["album"], t["cid"], t["ms"]])
+    else:
+        raise ValueError(f"{path.name}: save as .json or .csv")
+
+
+READERS = {".hezel": read_hezel, ".xml": read_xml, ".csv": read_csv, ".json": read_json}
 
 
 def read(path):

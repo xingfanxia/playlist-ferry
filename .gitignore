@@ -9,6 +9,7 @@ ferry-work/
 *.hezel
 *.xml
 *.csv
+*.json
 
 # Nor do keys and sign-ins.
 *.p8

@@ -14,6 +14,9 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
+from .service import Service
+from .sources import track
+
 REDIRECT = "http://127.0.0.1:8899/callback"
 SCOPES = "playlist-read-private playlist-modify-private playlist-modify-public"
 TOKEN = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "playlist-ferry" / "spotify.json"
@@ -80,10 +83,8 @@ def _save(client_id, token, refresh=None):
     return kept
 
 
-class Spotify:
+class Spotify(Service):
     name = "spotify"
-    overwrites = True
-    takes_unplayable = True
     batch = 100
 
     def __init__(self, per_second=3):
@@ -155,17 +156,39 @@ class Spotify:
             yield from page["items"]
             path = page.get("next")
 
-    def playlists(self):
+    def library(self):
         me = self.call("GET", "me")["id"]
-        mine = [p for p in self._pages("me/playlists?limit=50") if p and p["owner"]["id"] == me]
         return [
-            {"id": p["id"], "name": p["name"], "count": (p.get("items") or {}).get("total")} for p in mine
+            {
+                "id": p["id"],
+                "name": p["name"],
+                "public": bool(p.get("public")),
+                "kind": "mine" if p["owner"]["id"] == me else "followed",
+            }
+            for p in self._pages("me/playlists?limit=50")
+            if p
         ]
 
     def items(self, pid):
         rows = self._pages(f"playlists/{pid}/items?limit=50")
         # A song swapped for its local release still counts as the one that was added.
-        return [(r["item"].get("linked_from") or r["item"])["uri"] for r in rows if r.get("item")]
+        return [(r["item"].get("linked_from") or r["item"])["uri"] if r.get("item") else "" for r in rows]
+
+    def tracks(self, pid):
+        rows = [r["item"] for r in self._pages(f"playlists/{pid}/items?limit=50") if r.get("item")]
+        return [
+            track(
+                t["name"],
+                ", ".join(a["name"] or "" for a in t.get("artists") or []),
+                (t.get("album") or {}).get("name"),
+                ms=t.get("duration_ms"),
+            )
+            for t in rows
+        ]
+
+    def restorable(self, item):
+        """Not songs Spotify has dropped, nor files from someone's own disk."""
+        return item.startswith(("spotify:track:", "spotify:episode:"))
 
     @staticmethod
     def title(name):
@@ -174,9 +197,27 @@ class Spotify:
     def create(self, name, public=False):
         return self.call("POST", "me/playlists", {"name": name, "public": public}, retry=False)["id"]
 
+    def delete(self, pid):
+        """Take it out of the library, which is all Spotify offers; its site can recover it for 90 days."""
+        self.call(
+            "DELETE", "me/library?" + urllib.parse.urlencode({"uris": f"spotify:playlist:{pid}"}), retry=False
+        )
+
     def fill(self, pid, ids, partial=False):
-        """Make the playlist hold exactly ``ids`` in order. Spotify takes a batch whole or fails."""
+        """Make the playlist hold exactly ``ids`` in order. Spotify takes a batch whole or fails.
+
+        The first batch replaces the old songs, so if a later one fails they are put back.
+        """
+        have = self.items(pid) if len(ids) > self.batch else []
+        try:
+            self._write(pid, ids)
+        except (OSError, RuntimeError):
+            if have:
+                self._write(pid, have)
+            raise
+        return []
+
+    def _write(self, pid, ids):
         self.call("PUT", f"playlists/{pid}/items", {"uris": ids[: self.batch]})
         for i in range(self.batch, len(ids), self.batch):
             self.call("POST", f"playlists/{pid}/items", {"uris": ids[i : i + self.batch]}, retry=False)
-        return []

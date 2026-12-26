@@ -87,3 +87,35 @@ def test_netease_titles_lose_their_emoji():
     assert NetEase.title("起飞🛫️🚀") == "起飞"
     assert NetEase.title("🚀") == "Playlist"
     assert NetEase.title("Lofi Girl - beats to relax/study to") == "Lofi Girl - beats to relax/study to"
+
+
+def test_netease_reads_every_page():
+    p, asked = NetEase.__new__(NetEase), []
+    p.uid = 1
+
+    def call(path, data):
+        asked.append(data["offset"])
+        row = {"id": len(asked), "name": "x", "creator": {"userId": 1}, "privacy": 10}
+        return {"playlist": [row], "more": len(asked) < 3}
+
+    p.call = call
+    assert [q["id"] for q in p.playlists()] == [1, 2, 3]
+    assert asked == [0, 1, 2]
+
+
+def test_spotify_puts_the_old_songs_back_when_a_later_batch_fails():
+    from ferry.spotify import Spotify
+
+    p, there = Spotify.__new__(Spotify), ["old"]
+    p.items = lambda pid: list(there)
+
+    def call(method, path, body, retry=True):
+        if method == "PUT":
+            there[:] = body["uris"]
+        else:
+            raise RuntimeError("refused")
+
+    p.call = call
+    with pytest.raises(RuntimeError):
+        p.fill("x", [str(i) for i in range(101)])
+    assert there == ["old"]

@@ -5,32 +5,37 @@ import types
 
 import pytest
 
-from ferry import apple, applemusic, cli
+from ferry import apple, applemusic, cli, service, sources
 
 
-class Service:
+class Service(service.Service):
     batch = 100
-    takes_unplayable = True
 
     def __init__(self, overwrites=True, bad=()):
-        self.lists, self.names, self.overwrites, self.bad, self.reads = {}, {}, overwrites, set(bad), 0
+        self.lists, self.names, self.overwrites, self.bad = {}, {}, overwrites, set(bad)
+        self.public, self.made = set(), 0
 
     def add(self, name, items):
-        pid = f"p{len(self.lists)}"
+        pid = f"p{self.made}"
+        self.made += 1
         self.lists[pid], self.names[pid] = list(items), name
         return pid
 
-    def playlists(self):
-        return [{"id": p, "name": self.names[p], "count": len(v)} for p, v in self.lists.items()]
+    def library(self):
+        return [
+            {"id": p, "name": self.names[p], "public": p in self.public, "kind": "mine"} for p in self.lists
+        ]
 
     def items(self, pid):
-        self.reads += 1
         return list(self.lists[pid])
 
     title = staticmethod(lambda name: name)
 
     def create(self, name, public=False):
         return self.add(name, [])
+
+    def delete(self, pid):
+        del self.lists[pid]
 
     def fill(self, pid, ids, partial=False):
         refused = [i for i in ids if i in self.bad]
@@ -117,7 +122,7 @@ def test_interrupted_push_goes_on(go):
         raise RuntimeError("connection lost")
 
     s.fill = half
-    with pytest.raises(RuntimeError):
+    with pytest.raises(SystemExit):
         go(cli.push, s)
     s.fill = fill
     go(cli.push, s)
@@ -152,7 +157,7 @@ def test_restore_refuses_apple(monkeypatch, tmp_path):
     f.write_text(json.dumps({"id": "p", "name": "x", "items": ["1"]}))
     monkeypatch.setattr(cli, "connect", lambda args: Service(overwrites=False))
     with pytest.raises(SystemExit):
-        cli.restore(types.SimpleNamespace(backup=f, to="apple"))
+        cli.restore(types.SimpleNamespace(backup=[f], to="apple", partial=False))
 
 
 def test_apple_skips_what_cannot_be_played(go, monkeypatch):
@@ -171,3 +176,123 @@ def test_netease_says_how_to_sign_in(monkeypatch, tmp_path):
     monkeypatch.delenv("NETEASE_COOKIE", raising=False)
     with pytest.raises(RuntimeError, match="--cookie-file"):
         NetEase(tmp_path / "none")
+
+
+def _run(command, service, tmp_path, monkeypatch, to="netease", **more):
+    monkeypatch.setattr(cli, "connect", lambda args: service)
+    monkeypatch.setattr(cli.time, "sleep", lambda s: None)
+    command(types.SimpleNamespace(to=to, work=tmp_path, **more))
+
+
+def test_clear_backs_up_and_restore_brings_it_back(tmp_path, monkeypatch):
+    s = Service()
+    s.add("Old", ["a", "b"])
+    s.add("Other", ["c"])
+    _run(cli.clear, s, tmp_path, monkeypatch, yes=True, keep=None)
+    assert s.lists == {}
+    [old] = [f for f in (tmp_path / "backups").iterdir() if json.loads(f.read_text())["name"] == "Old"]
+    for _ in range(2):  # a second run finds the one it made
+        _run(cli.restore, s, tmp_path, monkeypatch, backup=[old], partial=False)
+        assert list(s.lists.values()) == [["a", "b"]]
+
+
+def test_clear_asks_first(tmp_path, monkeypatch):
+    s = Service()
+    s.add("Old", ["a"])
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    with pytest.raises(SystemExit):
+        _run(cli.clear, s, tmp_path, monkeypatch, yes=False, keep=None)
+    assert list(s.lists.values()) == [["a"]]
+
+
+def test_clear_stops_when_a_playlist_changed(tmp_path, monkeypatch):
+    s = Service()
+    pid = s.add("Old", ["a"])
+    monkeypatch.setattr("builtins.input", lambda _: s.lists[pid].append("new") or "netease")
+    with pytest.raises(SystemExit):
+        _run(cli.clear, s, tmp_path, monkeypatch, yes=False, keep=None)
+    assert s.lists[pid] == ["a", "new"]
+
+
+def test_empty_namesakes_do_not_stop_a_push(go):
+    s = Service()
+    s.add("Mix", [])
+    s.add("Mix", [])
+    go(cli.match, s)
+    go(cli.push, s)
+    assert sorted(s.lists.values()) == [[], ["s1", "s2"]]
+
+
+def test_refused_restore_keeps_what_is_there(tmp_path, monkeypatch):
+    s = Service(bad={"gone"})
+    pid = s.add("Mix", ["now"])
+    f = tmp_path / "b.json"
+    f.write_text(json.dumps({"to": "netease", "id": pid, "name": "Mix", "items": ["gone"]}))
+    with pytest.raises(SystemExit):
+        _run(cli.restore, s, tmp_path, monkeypatch, backup=[f], partial=False)
+    assert s.lists[pid] == ["now"]
+    with pytest.raises(SystemExit):
+        _run(cli.restore, s, tmp_path, monkeypatch, to="spotify", backup=[f], partial=False)
+    assert len(s.lists) == 1
+
+
+def test_a_public_empty_playlist_is_not_filled(go):
+    s = Service()
+    s.public.add(s.add("Mix", []))
+    go(cli.match, s)
+    go(cli.push, s)
+    assert s.lists == {"p0": [], "p1": ["s1", "s2"]}
+
+
+def test_songs_added_after_an_interruption_are_safe(go):
+    s = Service()
+    go(cli.match, s)
+    fill = s.fill
+
+    def half(pid, ids, partial=False):
+        s.lists[pid] = ids[:1]
+        raise RuntimeError("connection lost")
+
+    s.fill = half
+    with pytest.raises(SystemExit):
+        go(cli.push, s)
+    s.fill = fill
+    s.lists["p0"].append("by hand")
+    go(cli.push, s)
+    assert s.lists["p0"] == ["s1", "by hand"]
+
+
+def test_what_no_backup_can_restore_is_not_deleted(go, tmp_path, monkeypatch):
+    s = Service()
+    s.restorable = lambda i: i != "local file"
+    pid = s.add("Mix", ["local file"])
+    go(cli.match, s)
+    with pytest.raises(SystemExit):
+        go(cli.push, s, replace=True)
+    with pytest.raises(SystemExit):
+        _run(cli.clear, s, tmp_path, monkeypatch, yes=True, keep=None)
+    assert s.lists[pid] == ["local file"]
+
+
+def test_clear_can_spare_what_an_export_names(tmp_path, monkeypatch):
+    s = Service()
+    s.add("Mix", ["a"])
+    s.add("Old", ["b"])
+    export = tmp_path / "Mix.csv"
+    export.write_text("title,artist\nOne,Who\n", encoding="utf-8")
+    _run(cli.clear, s, tmp_path, monkeypatch, yes=True, keep=export)
+    assert [s.names[p] for p in s.lists] == ["Mix"]
+
+
+@pytest.mark.parametrize("name", ["all.json", "all.csv"])
+def test_read_saves_what_match_can_use(tmp_path, monkeypatch, name, capsys):
+    s = Service()
+    s.add("A", ["1"])
+    s.add("B", ["1", "2"])
+    row = {"1": sources.track("One", "Who", "X", "123", 61000), "2": sources.track("二", "谁")}
+    s.tracks = lambda pid: [row[i] for i in s.lists[pid]]
+    _run(cli.read, s, tmp_path, monkeypatch, only=None, all=False, out=tmp_path / name)
+    want = [{"name": "A", "tracks": [row["1"]]}, {"name": "B", "tracks": [row["1"], row["2"]]}]
+    assert sources.read(tmp_path / name) == want
+    _run(cli.read, s, tmp_path, monkeypatch, only=["B"], all=False, out=None)
+    assert "One - Who  [X] 1:01" in capsys.readouterr().out

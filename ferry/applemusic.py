@@ -5,6 +5,7 @@ page; this tool only ever sees the music user token Apple hands back.
 """
 
 import base64
+import gzip
 import http.server
 import json
 import os
@@ -19,6 +20,9 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec, utils
+
+from .service import Service
+from .sources import track
 
 API = "https://api.music.apple.com"
 PORT = 8898
@@ -51,6 +55,11 @@ document.addEventListener("musickitloaded", async () => {
 </script>
 <script src="https://js-cdn.music.apple.com/musickit/v3/musickit.js" async></script>
 """
+
+
+def _plain(raw):
+    """Apple gzips some answers without being asked to."""
+    return gzip.decompress(raw) if raw[:2] == b"\x1f\x8b" else raw
 
 
 def _b64(raw):
@@ -105,7 +114,12 @@ def login(key_file, key_id, team_id, open_browser=True):
     if not got:
         raise RuntimeError("Apple Music sign-in did not finish: timed out")
     CONFIG.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    kept = {"key_file": str(key_file), "key_id": key_id, "team_id": team_id, "user_token": got[0]}
+    kept = {
+        "key_file": str(Path(key_file).expanduser().resolve()),
+        "key_id": key_id,
+        "team_id": team_id,
+        "user_token": got[0],
+    }
     fd = os.open(CONFIG, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(kept, f)
@@ -122,7 +136,7 @@ def storefront():
     return json.loads(CONFIG.read_text())["store"]
 
 
-class AppleMusic:
+class AppleMusic(Service):
     name = "apple"
     batch = 100
     takes_unplayable = False  # not addable
@@ -148,22 +162,26 @@ class AppleMusic:
         time.sleep(max(0, pause))
 
     def call(self, method, path, body=None, retry=True):
-        for attempt in range(5 if retry else 1):
+        for attempt in range(5):
             self._wait()
             try:
                 data = json.dumps(body).encode() if body is not None else None
                 req = urllib.request.Request(API + path, data=data, headers=self.headers, method=method)
                 with urllib.request.urlopen(req, timeout=30) as r:
-                    return json.loads(r.read() or b"{}")
+                    return json.loads(_plain(r.read()) or b"{}")
             except urllib.error.HTTPError as e:
-                text = e.read().decode(errors="replace")
+                text = _plain(e.read()).decode(errors="replace")
                 error = RuntimeError(f"{method} {path.split('?')[0]}: {e.code} {text[:200]}")
                 error.code = e.code
-                if e.code != 429 and e.code < 500:
+                # A key made minutes ago is not known to all of Apple's servers, so a 401 can pass. Neither
+                # that nor a 429 did anything, so even a write may be sent again.
+                if e.code not in (401, 429) and (e.code < 500 or not retry):
                     raise error from e
             except OSError as e:
+                if not retry:  # a write whose reply got lost may have worked
+                    raise
                 error = e
-            if retry and attempt < 4:
+            if attempt < 4:
                 with self.lock:
                     self.next = max(self.next, time.time() + 3 * (attempt + 1))
         raise error
@@ -207,20 +225,42 @@ class AppleMusic:
             if path and "limit=" not in path:
                 path += "&limit=100"
 
-    def playlists(self):
+    def library(self):
         rows = self._pages("/v1/me/library/playlists?limit=100")
-        rows = [p for p in rows if p["attributes"].get("canEdit")]
-        return [{"id": p["id"], "name": p["attributes"].get("name", ""), "count": None} for p in rows]
+        return [
+            {
+                "id": p["id"],
+                "name": p["attributes"].get("name", ""),
+                "public": bool(p["attributes"].get("isPublic")),
+                "kind": "mine" if p["attributes"].get("canEdit") else "followed",
+            }
+            for p in rows
+        ]
 
     def items(self, pid):
+        params = [a.get("playParams") or {} for a in self._rows(pid)]
+        return [p.get("catalogId") or p.get("id") for p in params]
+
+    def tracks(self, pid):
+        return [
+            track(
+                a.get("name"),
+                a.get("artistName"),
+                a.get("albumName"),
+                (a.get("playParams") or {}).get("catalogId"),
+                a.get("durationInMillis"),
+            )
+            for a in self._rows(pid)
+        ]
+
+    def _rows(self, pid):
+        path = f"/v1/me/library/playlists/{pid}/tracks?limit=100"
         try:
-            rows = list(self._pages(f"/v1/me/library/playlists/{pid}/tracks?limit=100"))
+            return [r["attributes"] for r in self._pages(path)]
         except RuntimeError as e:
             if getattr(e, "code", 0) == 404:  # how Apple says "empty"
                 return []
             raise
-        params = [r["attributes"].get("playParams") or {} for r in rows]
-        return [p.get("catalogId") or p.get("id") for p in params]
 
     @staticmethod
     def title(name):
@@ -233,15 +273,42 @@ class AppleMusic:
     def fill(self, pid, ids, partial=False):
         """Append the rest of ``ids``; the playlist must hold the start of it. Returns what never showed up."""
         have = self.items(pid)
-        if have != ids[: len(have)]:
+        if not self.same(have, ids[: len(have)]):
             raise RuntimeError("the playlist holds other songs, or the same ones in another order")
         add = ids[len(have) :]
         for i in range(0, len(add), self.batch):
             rows = [{"id": s, "type": "songs"} for s in add[i : i + self.batch]]
-            self.call("POST", f"/v1/me/library/playlists/{pid}/tracks", {"data": rows}, retry=False)
-        for _ in range(10):  # new songs take a while to appear
-            missing = set(ids) - set(self.items(pid))
-            if not missing:
-                break
-            time.sleep(3)
-        return [i for i in ids if i in missing]
+            try:
+                self.call("POST", f"/v1/me/library/playlists/{pid}/tracks", {"data": rows}, retry=False)
+            except (OSError, RuntimeError) as e:
+                # Apple also says 500 when the songs did get in. Look before sending anything twice.
+                if getattr(e, "code", 500) < 500 or self._missing(pid, ids[: len(have) + i + len(rows)]):
+                    raise
+        return self._missing(pid, ids)
+
+    def same(self, there, ids):
+        """Apple files some songs under another ID of the same recording, so differing IDs are looked up."""
+        if len(there) != len(ids):
+            return False
+        odd = [(t, i) for t, i in zip(there, ids, strict=True) if t != i]
+        if not odd or not all(t for t, _ in odd):
+            return not odd
+        codes = self._isrc(sorted({x for pair in odd for x in pair}))
+        return all(codes.get(t) and codes.get(t) == codes.get(i) for t, i in odd)
+
+    def _isrc(self, ids):
+        """The international code of each recording: ``{id: isrc}``."""
+        found = {}
+        for i in range(0, len(ids), self.batch):
+            body = self.call("GET", f"/v1/catalog/{self.store}/songs?ids={','.join(ids[i : i + self.batch])}")
+            found |= {s["id"]: s["attributes"].get("isrc") for s in body.get("data") or []}
+        return found
+
+    def _missing(self, pid, ids):
+        """What is not in the playlist after giving new songs time to appear."""
+        for wait in (0, *[3] * 9):
+            time.sleep(wait)
+            there = self.items(pid)
+            if self.same(there[: len(ids)], ids):
+                return []
+        return [i for i in ids if i not in there]
